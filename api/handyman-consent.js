@@ -25,6 +25,9 @@ export const HANDYMAN_SMS_CONSENT_TEXT =
 export const HANDYMAN_SMS_SMALL_PRINT =
   "By submitting, you're asking Good Life Home Co. to contact you about this request. We'll call you at the number above to schedule. We don't sell or share your mobile number or text consent with third parties for their marketing.";
 
+// Page identity kept in Housecall Pro notes. Form submissions send
+// lead_source "Website" (WEBSITE_LEAD_SOURCE in hcp-lead.js). Call tracking
+// for (970) 634-6512 stays LP-Handyman outside this form payload.
 export const HANDYMAN_LEAD_SOURCE = "LP-Handyman";
 export const HANDYMAN_NURTURE_TAG = "nurture-handyman";
 
