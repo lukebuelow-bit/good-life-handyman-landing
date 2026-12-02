@@ -140,7 +140,7 @@ test("the alert uses the first name, city, tel link, UTMs, and Denver time", () 
   assert.match(alert.text, /Email: jordan@example.com/);
   assert.match(alert.text, /Address: 123 Linden St, Fort Collins CO, 80525/);
   assert.match(alert.text, /Job requested: Sticky door/);
-  assert.match(alert.text, /Lead source: LP-Handyman/);
+  assert.match(alert.text, /Lead source: Website/);
   assert.match(alert.text, /HCP lead id: lea_123/);
   assert.match(alert.text, /utm_source: facebook/);
   assert.match(alert.text, /utm_medium: cpc/);
@@ -239,10 +239,33 @@ test("missing SMTP settings fail the alert and still hide the lead", async () =>
   assert.equal(logged.includes("jordan@example.com"), false);
 });
 
+function savedLookupResponse(url) {
+  const href = String(url);
+  const collection = href.startsWith("https://api.housecallpro.com/lead_sources")
+    ? "lead_sources"
+    : href.startsWith("https://api.housecallpro.com/tags")
+      ? "tags"
+      : null;
+  if (!collection) return null;
+  const name = collection === "tags" ? "nurture-handyman" : "Website";
+  return {
+    ok: true,
+    status: 200,
+    json: async () => ({ total_pages: 1, [collection]: [{ name }] }),
+    text: async () => ""
+  };
+}
+
 test("a created lead returns 200 and sends one alert", async () => {
-  globalThis.fetch = async (url) => {
-    fetchCalls.push(String(url));
-    assert.equal(String(url), "https://api.housecallpro.com/leads");
+  globalThis.fetch = async (url, init) => {
+    const href = String(url);
+    fetchCalls.push(href);
+    const lookup = savedLookupResponse(href);
+    if (lookup) {
+      if (init && init.method === "POST") throw new Error(`Unexpected lookup create: ${href}`);
+      return lookup;
+    }
+    assert.equal(href, "https://api.housecallpro.com/leads");
     return {
       ok: true,
       status: 200,
@@ -256,7 +279,8 @@ test("a created lead returns 200 and sends one alert", async () => {
   assert.equal(sent.length, 1);
   assert.equal(sent[0].subject, "New handyman lead: Jordan (Fort Collins)");
   assert.match(sent[0].text, /HCP lead id: lea_real/);
-  assert.equal(fetchCalls.length, 1);
+  assert.match(sent[0].text, /Lead source: Website/);
+  assert.equal(fetchCalls.filter((url) => url === "https://api.housecallpro.com/leads").length, 1);
 });
 
 test("honeypot and too-fast drops do not email or call Housecall Pro", async () => {
@@ -294,11 +318,18 @@ test("an SMTP failure still returns the created lead", async () => {
   const errors = [];
   const original = console.error;
   console.error = (...args) => errors.push(args);
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    text: async () => JSON.stringify({ id: "lea_mail_fail", customer: { id: "cus_mail_fail" } })
-  });
+  globalThis.fetch = async (url, init) => {
+    const lookup = savedLookupResponse(url);
+    if (lookup) {
+      if (init && init.method === "POST") throw new Error(`Unexpected lookup create: ${String(url)}`);
+      return lookup;
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ id: "lea_mail_fail", customer: { id: "cus_mail_fail" } })
+    };
+  };
   setLeadAlertTransport({
     async sendMail() {
       const error = new Error("Invalid login for jordan@example.com");

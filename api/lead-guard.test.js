@@ -90,10 +90,32 @@ function blockOutboundFetch() {
   };
 }
 
+function savedLookupResponse(url) {
+  const href = String(url);
+  const collection = href.startsWith("https://api.housecallpro.com/lead_sources")
+    ? "lead_sources"
+    : href.startsWith("https://api.housecallpro.com/tags")
+      ? "tags"
+      : null;
+  if (!collection) return null;
+  const name = collection === "tags" ? "nurture-handyman" : "Website";
+  return {
+    ok: true,
+    status: 200,
+    json: async () => ({ total_pages: 1, [collection]: [{ name }] }),
+    text: async () => ""
+  };
+}
+
 function mockHcpSuccess() {
   globalThis.fetch = async (url, init) => {
     const href = String(url);
     fetchCalls.push(href);
+    const lookup = savedLookupResponse(href);
+    if (lookup) {
+      if (init && init.method === "POST") throw new Error(`Unexpected lookup create: ${href}`);
+      return lookup;
+    }
     if (href !== "https://api.housecallpro.com/leads") {
       throw new Error(`Unexpected URL in test mock: ${href}`);
     }
@@ -104,6 +126,10 @@ function mockHcpSuccess() {
       init
     };
   };
+}
+
+function leadPostCount() {
+  return fetchCalls.filter((url) => url === "https://api.housecallpro.com/leads").length;
 }
 
 beforeEach(() => {
@@ -364,7 +390,7 @@ test("localhost is dropped in production and allowed outside it", async () => {
   await handler(mockReq(validBody(), headers), res);
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.leadId, "lead_mock_1");
-  assert.equal(fetchCalls.length, 1);
+  assert.equal(leadPostCount(), 1);
 });
 
 test("a bad phone is a 400 and does not call Housecall Pro", async () => {
@@ -414,14 +440,20 @@ test("missing consent still creates a lead when the checkbox is not required", a
   assert.equal(res.body.ok, true);
   assert.equal(res.body.leadId, "lead_mock_1");
   assert.equal(res.body.message, FAKE_SUCCESS.message);
-  assert.equal(fetchCalls.length, 1);
+  assert.equal(leadPostCount(), 1);
 });
 
 test("a valid lead posts once to the mocked Housecall Pro endpoint", async () => {
   let sent;
   globalThis.fetch = async (url, init) => {
-    fetchCalls.push(String(url));
-    assert.equal(String(url), "https://api.housecallpro.com/leads");
+    const href = String(url);
+    fetchCalls.push(href);
+    const lookup = savedLookupResponse(href);
+    if (lookup) {
+      if (init && init.method === "POST") throw new Error(`Unexpected lookup create: ${href}`);
+      return lookup;
+    }
+    assert.equal(href, "https://api.housecallpro.com/leads");
     assert.equal(init.method, "POST");
     assert.equal(init.headers.Authorization, "Bearer test-key-do-not-use");
     sent = JSON.parse(init.body);
@@ -442,20 +474,29 @@ test("a valid lead posts once to the mocked Housecall Pro endpoint", async () =>
   });
   assert.equal(sent.customer.mobile_number, "9705550100");
   assert.equal(sent.customer.email, "jordan@example.com");
+  assert.equal(sent.lead_source, "Website");
+  assert.equal(sent.customer.lead_source, "Website");
+  assert.match(sent.customer.notes, /handyman landing \(LP-Handyman\)/);
   assert.deepEqual(sent.tags, ["nurture-handyman"]);
   for (const key of ATTRIBUTION_FIELDS) {
     assert.match(sent.customer.notes, new RegExp(`^${key}: $`, "m"));
   }
   assert.equal(Object.hasOwn(sent, "company_website"), false);
   assert.equal(Object.hasOwn(sent, "form_started_at"), false);
-  assert.equal(fetchCalls.length, 1);
+  assert.equal(leadPostCount(), 1);
 });
 
 test("a mocked Housecall Pro lead stores body attribution ahead of pageUrl", async () => {
   let sent;
   globalThis.fetch = async (url, init) => {
-    fetchCalls.push(String(url));
-    assert.equal(String(url), "https://api.housecallpro.com/leads");
+    const href = String(url);
+    fetchCalls.push(href);
+    const lookup = savedLookupResponse(href);
+    if (lookup) {
+      if (init && init.method === "POST") throw new Error(`Unexpected lookup create: ${href}`);
+      return lookup;
+    }
+    assert.equal(href, "https://api.housecallpro.com/leads");
     sent = JSON.parse(init.body);
     return {
       ok: true,
@@ -476,7 +517,7 @@ test("a mocked Housecall Pro lead stores body attribution ahead of pageUrl", asy
 
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.leadId, "lead_mock_utm");
-  assert.equal(fetchCalls.length, 1);
+  assert.equal(leadPostCount(), 1);
   assert.match(sent.customer.notes, /^utm_source: from-body$/m);
   assert.match(sent.customer.notes, /^utm_medium: cpc$/m);
   assert.match(sent.customer.notes, /^utm_campaign: unfinished-list$/m);
