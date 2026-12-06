@@ -6,6 +6,12 @@ import {
   HANDYMAN_SMS_CONSENT_VERSION
 } from "./handyman-consent.js";
 import { ATTRIBUTION_FIELDS, resolveAttribution } from "./attribution.js";
+import {
+  dropLeadSource,
+  guardedHcpFetch,
+  leadPayloadHasSource,
+  prepareHandymanHcpPayload
+} from "./hcp-lookups.js";
 import { deliverLeadAlert } from "./lead-alert.js";
 import {
   fieldLengthError,
@@ -19,12 +25,14 @@ import {
 export const ACCEPTED_LEAD_MESSAGE = "Handyman quote request created successfully.";
 export const HCP_LEADS_URL = "https://api.housecallpro.com/leads";
 
+// Luke's dashboard groups on this exact text. Every Good Life website form
+// uses it. The handyman page name stays in the lead notes.
+export const WEBSITE_LEAD_SOURCE = "Website";
+
 // Read at request time so tests can cover the required-consent branch.
 export const leadFormPolicy = {
   requireSmsConsent: HANDYMAN_SMS_CONSENT_REQUIRED
 };
-
-const nativeFetch = globalThis.fetch;
 
 export function acceptedLeadBody(leadId) {
   return {
@@ -92,6 +100,26 @@ function toIsoUtc(now) {
 
 function resolvePageUrl(body, options) {
   return clean(body.pageUrl) || clean(options.referer);
+}
+
+function queryParam(pageUrl, key) {
+  if (typeof pageUrl !== "string" || !pageUrl.trim()) return "";
+  try {
+    const params = new URL(pageUrl, "https://handyman.goodlifehomeco.pro").searchParams;
+    if (!params.has(key)) return "";
+    const value = params.get(key);
+    return value == null ? "" : value;
+  } catch {
+    return "";
+  }
+}
+
+// gclid is not one of the stored attribution fields. Read it the same way:
+// a non-empty body value wins, otherwise the page URL.
+function resolveGclid(body, pageUrl) {
+  const raw = body && body.gclid;
+  if (typeof raw === "string" && raw.length > 0) return raw;
+  return queryParam(pageUrl, "gclid");
 }
 
 function smsConsentNote({ consented, recordedAt, pageUrl }) {
@@ -169,6 +197,7 @@ export function buildHcpLead(body, options = {}) {
     "THE UNFINISHED LIST — HANDYMAN IN-HOME QUOTE",
     "",
     "Source: Good Life Handyman Landing Page",
+    `Landing page: handyman landing (${HANDYMAN_LEAD_SOURCE})`,
     "",
     `Name: ${person.entered}`,
     `Projects / unfinished list: ${projectList || "Not provided"}`,
@@ -182,6 +211,7 @@ export function buildHcpLead(body, options = {}) {
     "CTA: Book Your In-Home Quote",
     "",
     ATTRIBUTION_FIELDS.map((key) => `${key}: ${attribution[key]}`).join("\n"),
+    `gclid: ${resolveGclid(source, pageUrl)}`,
     "",
     smsConsentNote({ consented, recordedAt, pageUrl })
   ].join("\n");
@@ -212,7 +242,7 @@ export function buildHcpLead(body, options = {}) {
   const tags = consented ? [HANDYMAN_NURTURE_TAG] : [];
   const lead = applyLeadSourceAndTags(
     { customer },
-    { leadSource: HANDYMAN_LEAD_SOURCE, tags }
+    { leadSource: WEBSITE_LEAD_SOURCE, tags }
   );
 
   return { ok: true, body: lead };
@@ -273,13 +303,7 @@ async function alertForLead(details) {
 }
 
 async function postLead(body) {
-  if (process.env.NODE_ENV === "test" && globalThis.fetch === nativeFetch) {
-    const error = new Error("Refusing live Housecall Pro call from tests.");
-    error.code = "HCP_TEST_GUARD";
-    throw error;
-  }
-
-  return globalThis.fetch(HCP_LEADS_URL, {
+  return guardedHcpFetch(HCP_LEADS_URL, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${process.env.HCP_API_KEY}`,
@@ -320,9 +344,28 @@ export default async function handler(req, res) {
     return res.status(500).json({ ok: false, error: "HCP_API_KEY is missing" });
   }
 
+  const payload = structuredClone(screened.lead);
   try {
-    const response = await postLead(screened.lead);
-    const text = await response.text();
+    await prepareHandymanHcpPayload(payload);
+  } catch (error) {
+    if (error && error.code === "HCP_TEST_GUARD") throw error;
+    console.error("HCP HANDYMAN LOOKUP ERROR:", error && error.code ? error.code : "HCP_LOOKUP_ERROR");
+    dropLeadSource(payload);
+  }
+
+  try {
+    let response = await postLead(payload);
+    let text = await response.text();
+    // A bad lead_source must not fail the lead. Housecall Pro rejects an
+    // unknown source with 400 or 422. Drop it and create the lead once more.
+    // Other failures are not retried, so a server error cannot save the lead twice.
+    if ((response.status === 400 || response.status === 422) && leadPayloadHasSource(payload)) {
+      console.error("HCP HANDYMAN LEAD REJECTED:", response.status);
+      console.error("HCP HANDYMAN LEAD SOURCE DROPPED");
+      dropLeadSource(payload);
+      response = await postLead(payload);
+      text = await response.text();
+    }
     let data;
     try { data = JSON.parse(text); } catch { data = text; }
     if (!response.ok) {

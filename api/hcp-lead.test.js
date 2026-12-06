@@ -13,10 +13,12 @@ import {
   HANDYMAN_SMS_TERMS_LABEL
 } from "./handyman-consent.js";
 import { ATTRIBUTION_FIELDS } from "./attribution.js";
-import { applyLeadSourceAndTags, buildHcpLead } from "./hcp-lead.js";
+import handler, { applyLeadSourceAndTags, buildHcpLead, WEBSITE_LEAD_SOURCE } from "./hcp-lead.js";
+import { prepareHandymanHcpPayload } from "./hcp-lookups.js";
 
-// These tests call buildHcpLead only. They must not request /api/hcp-lead
-// or https://api.housecallpro.com/leads — each of those creates a real lead.
+// buildHcpLead tests do not call Housecall Pro. Handler tests below mock
+// fetch. They must not request /api/hcp-lead or the live Housecall Pro API —
+// each of those creates a real lead.
 
 const APPROVED_CONSENT_TEXT =
   "Yes, text me. I agree that Good Life Home Co. may send me automated marketing and follow-up text messages about my Unfinished List and in-home quote at the mobile number I entered. Consent is not a condition of purchase. Up to 6 messages over about 8 weeks. Msg & data rates may apply. Reply STOP to opt out, HELP for help. [SMS Terms] \u00b7 [Privacy Policy]";
@@ -62,15 +64,16 @@ test("approved handyman consent text and small print are verbatim", () => {
 test("applyLeadSourceAndTags sets lead_source and tags on the lead and the customer", () => {
   const mapped = applyLeadSourceAndTags(
     { customer: { first_name: "Jordan" } },
-    { leadSource: "LP-Handyman", tags: ["nurture-handyman"] }
+    { leadSource: "Website", tags: ["nurture-handyman"] }
   );
 
+  assert.equal(WEBSITE_LEAD_SOURCE, "Website");
   assert.deepEqual(mapped, {
-    lead_source: "LP-Handyman",
+    lead_source: "Website",
     tags: ["nurture-handyman"],
     customer: {
       first_name: "Jordan",
-      lead_source: "LP-Handyman",
+      lead_source: "Website",
       tags: ["nurture-handyman"]
     }
   });
@@ -86,9 +89,9 @@ test("consent yes with email sets nurture tag, lead source, and the consent reco
 
   assert.equal(result.ok, true);
   const { body } = result;
-  assert.equal(body.lead_source, "LP-Handyman");
+  assert.equal(body.lead_source, "Website");
   assert.deepEqual(body.tags, ["nurture-handyman"]);
-  assert.equal(body.customer.lead_source, "LP-Handyman");
+  assert.equal(body.customer.lead_source, "Website");
   assert.deepEqual(body.customer.tags, ["nurture-handyman"]);
   assert.equal(body.customer.email, "jordan@example.com");
   assert.equal(body.customer.first_name, "Jordan");
@@ -117,9 +120,9 @@ test("consent no omits the nurture tag, email, and verbatim consent text", () =>
 
   assert.equal(result.ok, true);
   const { body } = result;
-  assert.equal(body.lead_source, "LP-Handyman");
+  assert.equal(body.lead_source, "Website");
   assert.deepEqual(body.tags, []);
-  assert.equal(body.customer.lead_source, "LP-Handyman");
+  assert.equal(body.customer.lead_source, "Website");
   assert.deepEqual(body.customer.tags, []);
   assert.equal(Object.hasOwn(body.customer, "email"), false);
 
@@ -247,5 +250,241 @@ test("non-boolean smsConsent does not opt in", () => {
     assert.deepEqual(result.body.tags, []);
     assert.match(result.body.customer.notes, /SMS consent: No/);
     assert.equal(result.body.customer.notes.includes(APPROVED_CONSENT_TEXT), false);
+  }
+});
+
+test("notes keep the handyman page, LP-Handyman, UTMs, fbclid, and gclid", () => {
+  const pageUrl = `${PAGE}?utm_source=google&utm_medium=cpc&gclid=click-from-url&fbclid=fb-from-url`;
+  const result = build({
+    smsConsent: false,
+    pageUrl,
+    gclid: "click-from-body"
+  });
+  assert.equal(result.ok, true);
+  const notes = result.body.customer.notes;
+  assert.match(notes, /Source: Good Life Handyman Landing Page/);
+  assert.match(notes, /Landing page: handyman landing \(LP-Handyman\)/);
+  assert.match(notes, /^utm_source: google$/m);
+  assert.match(notes, /^utm_medium: cpc$/m);
+  assert.match(notes, /^fbclid: fb-from-url$/m);
+  assert.match(notes, /^gclid: click-from-body$/m);
+  assert.equal(result.body.lead_source, "Website");
+  assert.equal(result.body.customer.lead_source, "Website");
+});
+
+test("a gclid on the page URL is stored when the body omits it", () => {
+  const result = build({
+    smsConsent: false,
+    pageUrl: `${PAGE}?gclid=CjwKurl`
+  });
+  assert.match(result.body.customer.notes, /^gclid: CjwKurl$/m);
+});
+
+test("missing gclid stays empty", () => {
+  const result = build({ smsConsent: false, pageUrl: PAGE });
+  assert.match(result.body.customer.notes, /^gclid: $/m);
+});
+
+const LEADS_URL = "https://api.housecallpro.com/leads";
+
+function lookupCollection(url) {
+  const href = String(url);
+  if (href.startsWith("https://api.housecallpro.com/lead_sources")) return "lead_sources";
+  if (href.startsWith("https://api.housecallpro.com/tags")) return "tags";
+  return null;
+}
+
+function lookupResponse(collection, names, status = 200) {
+  const ok = status >= 200 && status < 300;
+  return {
+    ok,
+    status,
+    json: async () => ({
+      total_pages: 1,
+      [collection]: names.map((name) => ({ name }))
+    }),
+    text: async () => ""
+  };
+}
+
+function handlerRequest(overrides = {}) {
+  return {
+    method: "POST",
+    body: {
+      name: "Jordan Lee",
+      phone: "9705550100",
+      zip: "80525",
+      projectList: "Sticky door",
+      pageUrl: `${PAGE}?utm_source=google&gclid=click-1&fbclid=fb-1`,
+      company_website: "",
+      form_started_at: Date.now() - 10000,
+      ...overrides
+    },
+    headers: {
+      origin: "https://handyman.goodlifehomeco.pro",
+      referer: "https://handyman.goodlifehomeco.pro/"
+    }
+  };
+}
+
+function handlerResponse() {
+  return {
+    statusCode: 200,
+    body: undefined,
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    }
+  };
+}
+
+async function withHandlerEnv(run) {
+  const previous = {
+    NODE_ENV: process.env.NODE_ENV,
+    VERCEL_ENV: process.env.VERCEL_ENV,
+    HCP_API_KEY: process.env.HCP_API_KEY
+  };
+  const previousFetch = globalThis.fetch;
+  process.env.NODE_ENV = "test";
+  process.env.VERCEL_ENV = "production";
+  process.env.HCP_API_KEY = "test-key-do-not-use";
+  try {
+    await run();
+  } finally {
+    globalThis.fetch = previousFetch;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test("an unresolved Website source is omitted and the lead is still created", async () => {
+  await withHandlerEnv(async () => {
+    const leadPosts = [];
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      const collection = lookupCollection(href);
+      if (collection) return lookupResponse(collection, [], 404);
+      assert.equal(href, LEADS_URL);
+      leadPosts.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: "lead_no_source", customer: { id: "cus_no_source" } })
+      };
+    };
+
+    const res = handlerResponse();
+    await handler(handlerRequest(), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.leadId, "lead_no_source");
+    assert.equal(leadPosts.length, 1);
+    assert.equal(Object.hasOwn(leadPosts[0], "lead_source"), false);
+    assert.equal(Object.hasOwn(leadPosts[0].customer, "lead_source"), false);
+    assert.match(leadPosts[0].customer.notes, /handyman landing \(LP-Handyman\)/);
+    assert.match(leadPosts[0].customer.notes, /Good Life Handyman Landing Page/);
+    assert.match(leadPosts[0].customer.notes, /^utm_source: google$/m);
+    assert.match(leadPosts[0].customer.notes, /^gclid: click-1$/m);
+    assert.match(leadPosts[0].customer.notes, /^fbclid: fb-1$/m);
+  });
+});
+
+test("a rejected Website source is dropped and the lead is created on retry", async () => {
+  await withHandlerEnv(async () => {
+    const leadPosts = [];
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      const collection = lookupCollection(href);
+      if (collection) {
+        assert.notEqual(init && init.method, "POST");
+        const names = collection === "tags" ? ["nurture-handyman"] : ["Website"];
+        return lookupResponse(collection, names);
+      }
+      assert.equal(href, LEADS_URL);
+      const body = JSON.parse(init.body);
+      leadPosts.push(body);
+      if (leadPosts.length === 1) {
+        return { ok: false, status: 422, text: async () => JSON.stringify({ error: "bad source" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: "lead_retry", customer: { id: "cus_retry" } })
+      };
+    };
+
+    const res = handlerResponse();
+    await handler(handlerRequest({ smsConsent: true }), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.leadId, "lead_retry");
+    assert.equal(leadPosts.length, 2);
+    assert.equal(leadPosts[0].lead_source, "Website");
+    assert.equal(leadPosts[0].customer.lead_source, "Website");
+    assert.deepEqual(leadPosts[0].tags, ["nurture-handyman"]);
+    assert.equal(Object.hasOwn(leadPosts[1], "lead_source"), false);
+    assert.equal(Object.hasOwn(leadPosts[1].customer, "lead_source"), false);
+    assert.deepEqual(leadPosts[1].tags, ["nurture-handyman"]);
+    assert.match(leadPosts[1].customer.notes, /LP-Handyman/);
+  });
+});
+
+test("a resolved Website source is sent once on the lead and the customer", async () => {
+  await withHandlerEnv(async () => {
+    const leadPosts = [];
+    const methods = [];
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      methods.push(`${(init && init.method) || "GET"} ${href}`);
+      const collection = lookupCollection(href);
+      if (collection) {
+        const names = collection === "tags" ? ["nurture-handyman"] : ["Website"];
+        return lookupResponse(collection, names);
+      }
+      assert.equal(href, LEADS_URL);
+      leadPosts.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: "lead_website", customer: { id: "cus_website" } })
+      };
+    };
+
+    const res = handlerResponse();
+    await handler(handlerRequest(), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.leadId, "lead_website");
+    assert.equal(leadPosts.length, 1);
+    assert.equal(leadPosts[0].lead_source, "Website");
+    assert.equal(leadPosts[0].customer.lead_source, "Website");
+    assert.equal(methods.some((call) => call.startsWith("POST https://api.housecallpro.com/lead_sources")), false);
+  });
+});
+
+test("prepareHandymanHcpPayload drops a source Housecall Pro will not save", async () => {
+  const previous = process.env.HCP_API_KEY;
+  process.env.HCP_API_KEY = "test-key-do-not-use";
+  try {
+    const built = build({ pageUrl: PAGE });
+    assert.equal(built.ok, true);
+    const calls = [];
+    await prepareHandymanHcpPayload(built.body, async (url, init) => {
+      calls.push(`${(init && init.method) || "GET"} ${String(url)}`);
+      const collection = lookupCollection(url);
+      assert.ok(collection);
+      return lookupResponse(collection, [], 404);
+    });
+    assert.equal(Object.hasOwn(built.body, "lead_source"), false);
+    assert.equal(Object.hasOwn(built.body.customer, "lead_source"), false);
+    assert.match(built.body.customer.notes, /Good Life Handyman Landing Page/);
+    assert.match(built.body.customer.notes, /LP-Handyman/);
+    assert.equal(calls.some((call) => call.includes("/leads")), false);
+  } finally {
+    if (previous === undefined) delete process.env.HCP_API_KEY;
+    else process.env.HCP_API_KEY = previous;
   }
 });
